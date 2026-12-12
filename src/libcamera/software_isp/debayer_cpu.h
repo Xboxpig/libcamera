@@ -42,7 +42,9 @@ public:
 	std::vector<PixelFormat> formats(PixelFormat input) override;
 	std::tuple<unsigned int, unsigned int>
 	strideAndFrameSize(const PixelFormat &outputFormat, const Size &size) override;
-	void process(uint32_t frame, FrameBuffer *input, FrameBuffer *output, const DebayerParams &params) override;
+	void process(uint32_t frame, FrameBuffer *input,
+		     std::vector<std::pair<const Stream *, FrameBuffer *>> outputs,
+		     const DebayerParams &params) override;
 	int start() override;
 	void stop() override;
 	SizeRange sizes(PixelFormat inputFormat, const Size &inputSize) override;
@@ -156,6 +158,34 @@ private:
 	Rectangle window_;
 	std::unique_ptr<SwStatsCpu> stats_;
 	unsigned int xShift_; /* Offset of 0/1 applied to window_.x */
+
+	/*
+	 * TB8703N (SPEC-CAMERA-02 C3): semi-planar YUV (NV12/NV21) output.
+	 * The bayer kernels render into an intermediate BGRA work buffer
+	 * (libyuv "ARGB"), converted to NV12/NV21 with libyuv in process().
+	 * Required by the Android Camera HAL, which mandates YCbCr_420_888.
+	 */
+	bool yuvOutput_ = false;
+	bool yuvNV21_ = false;
+	unsigned int yuvStride_ = 0;
+	std::vector<uint8_t> rgbWork_;
+
+	/*
+	 * TB8703N (SPEC-CAMERA-02 C4): multi-stream YUV output.  The frame is
+	 * debayered once at the size of the primary (largest) stream; every
+	 * other stream is produced from it with libyuv NV12 scaling.  When a
+	 * request does not carry a buffer for the primary stream, the debayer
+	 * renders into yuvScratch_ instead.
+	 */
+	static constexpr unsigned int kMaxOutputs = 4;
+	struct YuvOutputPlan {
+		const Stream *stream;
+		Size size;
+		unsigned int stride;
+		unsigned int frameSize;
+	};
+	std::vector<YuvOutputPlan> yuvPlans_; /* [0] is the primary stream */
+	std::vector<uint8_t> yuvScratch_;
 
 	static constexpr unsigned int kMinThreads = 1;
 	static constexpr unsigned int kMaxThreads = 8;

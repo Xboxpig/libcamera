@@ -542,6 +542,17 @@ public:
 };
 REGISTER_CAMERA_SENSOR_HELPER("imx214", CameraSensorHelperImx214)
 
+class CameraSensorHelperOv02a10 : public CameraSensorHelper
+{
+public:
+	CameraSensorHelperOv02a10()
+	{
+		/* OV02A10 analogue gain register is in sixteenths. */
+		gain_ = AnalogueGainLinear{ 1, 0, 0, 16 };
+	}
+};
+REGISTER_CAMERA_SENSOR_HELPER("ov02a10", CameraSensorHelperOv02a10)
+
 class CameraSensorHelperImx219 : public CameraSensorHelper
 {
 public:

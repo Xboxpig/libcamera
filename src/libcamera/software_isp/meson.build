@@ -27,6 +27,9 @@ libcamera_internal_sources += files([
     'swstats_cpu.cpp',
 ])
 
+# TB8703N: NV12/NV21 debayer output goes through libyuv.
+libcamera_deps += [libyuv_dep]
+
 if mesa_works
     config_h.set('HAVE_DEBAYER_EGL', 1)
     libcamera_internal_sources += files([

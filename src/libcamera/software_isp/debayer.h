@@ -48,7 +48,15 @@ public:
 	strideAndFrameSize(const PixelFormat &outputFormat, const Size &size) = 0;
 	virtual uint32_t preferredInputStride([[maybe_unused]] const PixelFormat &inputFormat, [[maybe_unused]] const Size &size) { return 0; }
 
-	virtual void process(uint32_t frame, FrameBuffer *input, FrameBuffer *output, const DebayerParams &params) = 0;
+	/*
+	 * TB8703N (SPEC-CAMERA-02 C4): the debayer processes one input frame
+	 * into one or more output buffers (the Android HAL configures a
+	 * preview stream plus a JPEG-source stream).  Outputs are completed
+	 * in vector order.
+	 */
+	virtual void process(uint32_t frame, FrameBuffer *input,
+			     std::vector<std::pair<const Stream *, FrameBuffer *>> outputs,
+			     const DebayerParams &params) = 0;
 	virtual int start() { return 0; }
 	virtual void stop() {}
 
@@ -87,6 +95,8 @@ private:
 
 protected:
 	void dmaSyncBegin(std::vector<DmaSyncer> &dmaSyncers, FrameBuffer *input, FrameBuffer *output);
+	void dmaSyncBegin(std::vector<DmaSyncer> &dmaSyncers, FrameBuffer *input,
+			  const std::vector<std::pair<const Stream *, FrameBuffer *>> &outputs);
 	static bool isStandardBayerOrder(BayerFormat::Order order);
 };
 

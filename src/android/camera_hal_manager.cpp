@@ -170,6 +170,14 @@ void CameraHalManager::cameraAdded(std::shared_ptr<Camera> cam)
 		return;
 	}
 
+	/* Discovery order varies when the Android provider restarts. */
+	if (!isCameraExternal && isCameraNew) {
+		if (cam->id() == "/base/soc@0/cci@1b0c000/i2c-bus@0/camera-sensor@10")
+			id = 0;
+		else if (cam->id() == "/base/soc@0/cci@1b0c000/i2c-bus@1/camera-sensor@3d")
+			id = 1;
+	}
+
 	/* Create a CameraDevice instance to wrap the libcamera Camera. */
 	std::unique_ptr<CameraDevice> camera = CameraDevice::create(id, cam);
 

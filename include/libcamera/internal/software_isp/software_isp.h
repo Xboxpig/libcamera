@@ -80,7 +80,8 @@ public:
 	int queueBuffers(uint32_t frame, FrameBuffer *input,
 			 const std::map<const Stream *, FrameBuffer *> &outputs);
 
-	void process(uint32_t frame, FrameBuffer *input, FrameBuffer *output);
+	void process(uint32_t frame, FrameBuffer *input,
+		     std::vector<std::pair<const Stream *, FrameBuffer *>> outputs);
 
 	Signal<FrameBuffer *> inputBufferReady;
 	Signal<FrameBuffer *> outputBufferReady;
@@ -104,6 +105,13 @@ private:
 	std::unique_ptr<ipa::soft::IPAProxySoft> ipa_;
 	std::deque<FrameBuffer *> queuedInputBuffers_;
 	std::deque<FrameBuffer *> queuedOutputBuffers_;
+
+	/*
+	 * TB8703N (SPEC-CAMERA-02 C4): per-stream frame sizes recorded at
+	 * configure() time, so exportBuffers() sizes buffers for the stream
+	 * it is called for instead of assuming the single/primary output.
+	 */
+	std::map<const Stream *, unsigned int> streamFrameSizes_;
 };
 
 } /* namespace libcamera */

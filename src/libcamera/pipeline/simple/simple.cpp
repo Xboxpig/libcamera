@@ -433,7 +433,20 @@ protected:
 
 private:
 	static constexpr unsigned int kMaxQueuedRequestsDevice = 4;
-	static constexpr unsigned int kNumInternalBuffers = 4;
+	static unsigned int numInternalBuffers(const SimpleCameraData *data)
+	{
+		/*
+		 * The MSM8953 VFE needs a ping/pong pair plus a pending buffer.
+		 * Let the software ISP hold up to four requests without draining
+		 * that queue and triggering a full frame-drop period.
+		 */
+		const auto &id = data->sensor_->id();
+		if (data->swIsp_ && !data->rawStream_ &&
+		    (id == "/base/soc@0/cci@1b0c000/i2c-bus@0/camera-sensor@10" ||
+		     id == "/base/soc@0/cci@1b0c000/i2c-bus@1/camera-sensor@3d"))
+			return kMaxQueuedRequestsDevice + 4;
+		return 4;
+	}
 
 	struct EntityData {
 		std::unique_ptr<V4L2VideoDevice> video;
@@ -1380,12 +1393,20 @@ CameraConfiguration::Status SimpleCameraConfiguration::validate()
 		}
 
 		const unsigned int bufferCount = cfg.bufferCount;
-		if (!bufferCount)
+		if (!bufferCount) {
+			/*
+			 * TB8703N (SPEC-CAMERA-02 C4): filling an unset
+			 * bufferCount with the default is not an adjustment
+			 * of a requested value (same rationale as the
+			 * unspecified color space above).  The Android
+			 * Camera HAL builds StreamConfigurations with
+			 * bufferCount 0 and requires validate() == Valid.
+			 */
 			cfg.bufferCount = kNumBuffersDefault;
-		else if (bufferCount > kNumBuffersMax)
+			LOG(SimplePipeline, Debug)
+				<< "Unset bufferCount set to " << cfg.bufferCount;
+		} else if (bufferCount > kNumBuffersMax) {
 			cfg.bufferCount = kNumBuffersMax;
-
-		if (cfg.bufferCount != bufferCount) {
 			LOG(SimplePipeline, Debug)
 				<< "Adjusting bufferCount from " << bufferCount
 				<< " to " << cfg.bufferCount;
@@ -1598,7 +1619,7 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
 	inputCfg.pixelFormat = videoFormat.toPixelFormat();
 	inputCfg.size = pipeConfig->captureSize;
 	inputCfg.stride = captureFormat.planes[0].bpl;
-	inputCfg.bufferCount = kNumInternalBuffers;
+	inputCfg.bufferCount = numInternalBuffers(data);
 
 	if (data->converter_) {
 		return data->converter_->configure(inputCfg, outputCfgs);
@@ -1647,7 +1668,7 @@ int SimplePipelineHandler::start(Camera *camera, [[maybe_unused]] const ControlL
 		 * When using the converter allocate a fixed number of internal
 		 * buffers.
 		 */
-		ret = video->allocateBuffers(kNumInternalBuffers,
+		ret = video->allocateBuffers(numInternalBuffers(data),
 					     &data->conversionBuffers_);
 	} else {
 		/*

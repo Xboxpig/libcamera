@@ -66,15 +66,28 @@ void PostProcessorYuv::process(Camera3RequestDescriptor::StreamBuffer *streamBuf
 		return;
 	}
 
+	/*
+	 * TB8703N (SPEC-CAMERA-02 C4): the destination is a gralloc buffer
+	 * whose plane strides are chosen by the allocator (minigbm aligns
+	 * NV12 luma to 128 on msm), so use the real strides reported by the
+	 * CameraBuffer instead of assuming natural width strides.
+	 */
+	unsigned int dstStride[2];
+	for (unsigned int i = 0; i < 2; i++) {
+		dstStride[i] = destination->stride(i);
+		if (!dstStride[i])
+			dstStride[i] = destinationStride_[i];
+	}
+
 	int ret = libyuv::NV12Scale(sourceMapped.planes()[0].data(),
 				    sourceStride_[0],
 				    sourceMapped.planes()[1].data(),
 				    sourceStride_[1],
 				    sourceSize_.width, sourceSize_.height,
 				    destination->plane(0).data(),
-				    destinationStride_[0],
+				    dstStride[0],
 				    destination->plane(1).data(),
-				    destinationStride_[1],
+				    dstStride[1],
 				    destinationSize_.width,
 				    destinationSize_.height,
 				    libyuv::FilterMode::kFilterBilinear);

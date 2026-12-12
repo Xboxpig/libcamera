@@ -296,6 +296,11 @@ int SoftwareIsp::configure(const StreamConfiguration &inputCfg,
 	if (ret < 0)
 		return ret;
 
+	/* TB8703N: record per-stream frame sizes for exportBuffers(). */
+	streamFrameSizes_.clear();
+	for (const StreamConfiguration &outputCfg : outputCfgs)
+		streamFrameSizes_[outputCfg.stream()] = outputCfg.frameSize;
+
 	LOG(SoftwareIsp, Info)
 		<< "Input " << inputCfg.size
 		<< "-" << BayerFormat::fromPixelFormat(inputCfg.pixelFormat)
@@ -317,11 +322,19 @@ int SoftwareIsp::exportBuffers(const Stream *stream, unsigned int count,
 {
 	ASSERT(debayer_ != nullptr);
 
-	/* single output for now */
 	if (stream == nullptr)
 		return -EINVAL;
 
-	return dmaHeap_.exportBuffers(count, { debayer_->frameSize() }, buffers);
+	/*
+	 * TB8703N (SPEC-CAMERA-02 C4): multiple output streams are supported;
+	 * size the buffers for the stream they are exported for.
+	 */
+	unsigned int frameSize = debayer_->frameSize();
+	auto it = streamFrameSizes_.find(stream);
+	if (it != streamFrameSizes_.end())
+		frameSize = it->second;
+
+	return dmaHeap_.exportBuffers(count, { frameSize }, buffers);
 }
 
 /**
@@ -352,10 +365,6 @@ int SoftwareIsp::queueBuffers(uint32_t frame, FrameBuffer *input,
 	if (outputs.empty())
 		return -EINVAL;
 
-	/* We only support a single stream for now. */
-	if (outputs.size() != 1)
-		return -EINVAL;
-
 	for (auto [stream, buffer] : outputs) {
 		if (!buffer)
 			return -EINVAL;
@@ -363,10 +372,21 @@ int SoftwareIsp::queueBuffers(uint32_t frame, FrameBuffer *input,
 
 	queuedInputBuffers_.push_back(input);
 
+	/*
+	 * TB8703N (SPEC-CAMERA-02 C4): hand all requested outputs to the
+	 * debayer in one call, so the bayer input is processed exactly once
+	 * per frame regardless of how many streams requested a buffer.  The
+	 * debayer completes the output buffers in the order of this vector,
+	 * matching the queuedOutputBuffers_ FIFO.
+	 */
+	std::vector<std::pair<const Stream *, FrameBuffer *>> outputsVec;
+	outputsVec.reserve(outputs.size());
 	for (const auto &[stream, buffer] : outputs) {
 		queuedOutputBuffers_.push_back(buffer);
-		process(frame, input, buffer);
+		outputsVec.emplace_back(stream, buffer);
 	}
+
+	process(frame, input, std::move(outputsVec));
 
 	return 0;
 }
@@ -422,13 +442,15 @@ void SoftwareIsp::stop()
  * \brief Passes the input framebuffer to the ISP worker to process
  * \param[in] frame The frame number
  * \param[in] input The input framebuffer
- * \param[out] output The framebuffer to write the processed frame to
+ * \param[out] outputs The stream/framebuffer pairs to write the processed frame to
  */
-void SoftwareIsp::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output)
+void SoftwareIsp::process(uint32_t frame, FrameBuffer *input,
+			  std::vector<std::pair<const Stream *, FrameBuffer *>> outputs)
 {
 	ipa_->computeParams(frame);
 	debayer_->invokeMethod(&Debayer::process,
-			       ConnectionTypeQueued, frame, input, output, debayerParams_);
+			       ConnectionTypeQueued, frame, input,
+			       std::move(outputs), debayerParams_);
 }
 
 void SoftwareIsp::saveIspParams()

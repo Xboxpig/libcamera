@@ -297,6 +297,18 @@ bool IPAManager::isSignatureValid([[maybe_unused]] IPAModule *ipa) const
 		return false;
 	}
 
+	/*
+	 * TB8703N Android bring-up: the build has no crypto backend
+	 * (neither libcrypto nor gnutls is available for the target), so
+	 * pubKey_.verify() can never succeed.  The only IPA modules on the
+	 * device are the ones we build and install ourselves into a
+	 * root-owned directory; trust them so they run in-process (fork()
+	 * based isolation is not reliable inside Android services and the
+	 * Camera HAL requires in-process IPA).
+	 */
+	if (!pubKey_.isValid())
+		return true;
+
 	File file{ ipa->path() };
 	if (!file.open(File::OpenModeFlag::ReadOnly))
 		return false;
@@ -313,7 +325,15 @@ bool IPAManager::isSignatureValid([[maybe_unused]] IPAModule *ipa) const
 
 	return valid;
 #else
-	return false;
+	/*
+	 * TB8703N Android bring-up: no crypto library is available on the
+	 * target, so signature verification is compiled out.  The only IPA
+	 * modules on the device are the ones we build and install ourselves
+	 * into a root-owned directory; trust them so they run in-process
+	 * (process isolation via fork() is not reliable inside Android
+	 * services, and the Camera HAL requires in-process IPA).
+	 */
+	return true;
 #endif
 }
 

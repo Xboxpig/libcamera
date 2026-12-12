@@ -18,6 +18,9 @@
 
 #include <linux/dma-buf.h>
 
+#include <libyuv/convert_from_argb.h>
+#include <libyuv/scale.h>
+
 #include <libcamera/base/thread.h>
 
 #include <libcamera/formats.h>
@@ -437,7 +440,9 @@ int DebayerCpu::getInputConfig(PixelFormat inputFormat, DebayerInputConfig &conf
 						   formats::ARGB8888,
 						   formats::BGR888,
 						   formats::XBGR8888,
-						   formats::ABGR8888 };
+						   formats::ABGR8888,
+						   formats::NV12,
+						   formats::NV21 };
 
 	if ((bayerFormat.bitDepth == 8 || bayerFormat.bitDepth == 10 || bayerFormat.bitDepth == 12) &&
 	    bayerFormat.packing == BayerFormat::Packing::None &&
@@ -484,6 +489,11 @@ int DebayerCpu::getOutputConfig(PixelFormat outputFormat, DebayerOutputConfig &c
 	if (outputFormat == formats::XRGB8888 || outputFormat == formats::ARGB8888 ||
 	    outputFormat == formats::XBGR8888 || outputFormat == formats::ABGR8888) {
 		config.bpp = 32;
+		return 0;
+	}
+
+	if (outputFormat == formats::NV12 || outputFormat == formats::NV21) {
+		config.bpp = 12;
 		return 0;
 	}
 
@@ -543,6 +553,14 @@ int DebayerCpu::setDebayerFunctions(PixelFormat inputFormat,
 	};
 
 	switch (outputFormat) {
+	case formats::NV12:
+	case formats::NV21:
+		/*
+		 * TB8703N: render BGRA (libyuv "ARGB") into the intermediate
+		 * work buffer; process() converts to NV12/NV21 with libyuv.
+		 */
+		addAlphaByte = true;
+		break;
 	case formats::XRGB8888:
 	case formats::ARGB8888:
 		addAlphaByte = true;
@@ -660,14 +678,47 @@ int DebayerCpu::configure(const StreamConfiguration &inputCfg,
 
 	inputConfig_.stride = inputCfg.stride;
 
-	if (outputCfgs.size() != 1) {
+	if (outputCfgs.empty() || outputCfgs.size() > kMaxOutputs) {
 		LOG(Debayer, Error)
 			<< "Unsupported number of output streams: "
 			<< outputCfgs.size();
 		return -EINVAL;
 	}
 
-	const StreamConfiguration &outputCfg = outputCfgs[0];
+	/*
+	 * TB8703N (SPEC-CAMERA-02 C4): the frame is debayered once at the
+	 * size of the primary (largest) stream; other streams are scaled
+	 * from it with libyuv.  Only NV12/NV21 multi-stream configurations
+	 * are supported (the Android HAL always uses them).
+	 */
+	unsigned int primaryIndex = 0;
+	for (unsigned int i = 1; i < outputCfgs.size(); i++) {
+		const StreamConfiguration &cfg = outputCfgs[i];
+		const StreamConfiguration &best = outputCfgs[primaryIndex];
+		if (cfg.size.width * cfg.size.height >
+		    best.size.width * best.size.height)
+			primaryIndex = i;
+	}
+
+	const StreamConfiguration &outputCfg = outputCfgs[primaryIndex];
+
+	if (outputCfgs.size() > 1) {
+		bool primaryIsYuv = outputCfg.pixelFormat == formats::NV12 ||
+				    outputCfg.pixelFormat == formats::NV21;
+		for (unsigned int i = 0; i < outputCfgs.size(); i++) {
+			const StreamConfiguration &cfg = outputCfgs[i];
+			if (!primaryIsYuv ||
+			    cfg.pixelFormat != outputCfg.pixelFormat ||
+			    cfg.size.width > outputCfg.size.width ||
+			    cfg.size.height > outputCfg.size.height) {
+				LOG(Debayer, Error)
+					<< "Unsupported multi-stream output: "
+					<< cfg.toString() << " with primary "
+					<< outputCfg.toString();
+				return -EINVAL;
+			}
+		}
+	}
 	SizeRange outSizeRange = sizes(inputCfg.pixelFormat, inputCfg.size);
 	std::tie(outputConfig_.stride, outputConfig_.frameSize) =
 		strideAndFrameSize(outputCfg.pixelFormat, outputCfg.size);
@@ -687,6 +738,49 @@ int DebayerCpu::configure(const StreamConfiguration &inputCfg,
 		return -EINVAL;
 
 	ccmEnabled_ = ccmEnabled;
+
+	yuvOutput_ = (outputCfg.pixelFormat == formats::NV12 ||
+		      outputCfg.pixelFormat == formats::NV21);
+	if (yuvOutput_) {
+		yuvNV21_ = outputCfg.pixelFormat == formats::NV21;
+		yuvStride_ = outputConfig_.stride;
+		/*
+		 * The bayer kernels render BGRA into rgbWork_ using
+		 * outputConfig_.stride; process() then converts to NV12/NV21
+		 * at yuvStride_.
+		 */
+		outputConfig_.stride = outputCfg.size.width * 4;
+		rgbWork_.resize(outputConfig_.stride * outputCfg.size.height);
+	} else {
+		rgbWork_.clear();
+	}
+
+	/* Record the per-stream output plans, primary first. */
+	yuvPlans_.clear();
+	yuvScratch_.clear();
+	if (yuvOutput_) {
+		yuvPlans_.push_back({ outputCfg.stream(), outputCfg.size,
+				      yuvStride_,
+				      yuvStride_ * outputCfg.size.height * 3 / 2 });
+		for (unsigned int i = 0; i < outputCfgs.size(); i++) {
+			if (i == primaryIndex)
+				continue;
+			const StreamConfiguration &cfg = outputCfgs[i];
+			unsigned int stride, frameSize;
+			std::tie(stride, frameSize) =
+				strideAndFrameSize(cfg.pixelFormat, cfg.size);
+			if (stride != cfg.stride) {
+				LOG(Debayer, Error)
+					<< "Invalid stride for secondary output "
+					<< cfg.toString();
+				return -EINVAL;
+			}
+			yuvPlans_.push_back({ cfg.stream(), cfg.size, stride,
+					      frameSize });
+		}
+		if (yuvPlans_.size() > 1)
+			yuvScratch_.resize(yuvPlans_[0].frameSize);
+	}
 
 	/*
 	 * Lookup tables must be initialized because the initial value is used for
@@ -780,6 +874,13 @@ DebayerCpu::strideAndFrameSize(const PixelFormat &outputFormat, const Size &size
 
 	if (getOutputConfig(outputFormat, config) != 0)
 		return std::make_tuple(0, 0);
+
+	if (outputFormat == formats::NV12 || outputFormat == formats::NV21) {
+		/* Semi-planar: stride is the luma stride. */
+		unsigned int stride = (size.width + 7) & ~7;
+
+		return std::make_tuple(stride, stride * size.height * 3 / 2);
+	}
 
 	/* round up to multiple of 8 for 64 bits alignment */
 	unsigned int stride = (size.width * config.bpp / 8 + 7) & ~7;
@@ -1065,31 +1166,69 @@ void DebayerCpu::updateLookupTables(const DebayerParams &params)
 	params_ = params;
 }
 
-void DebayerCpu::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output, const DebayerParams &params)
+void DebayerCpu::process(uint32_t frame, FrameBuffer *input,
+			 std::vector<std::pair<const Stream *, FrameBuffer *>> outputs,
+			 const DebayerParams &params)
 {
 	bench_.startFrame();
 
 	std::vector<DmaSyncer> dmaSyncers;
 
-	dmaSyncBegin(dmaSyncers, input, output);
+	dmaSyncBegin(dmaSyncers, input, outputs);
 
 	updateLookupTables(params);
 
+	/*
+	 * TB8703N (SPEC-CAMERA-02 C4): identify the primary output buffer.
+	 * With a single-stream configuration the only buffer is primary; in
+	 * multi-stream configurations the primary stream's buffer may be
+	 * absent from this request, in which case the frame is debayered
+	 * into yuvScratch_ and only the scaled outputs are produced.
+	 */
+	FrameBuffer *primary = nullptr;
+	if (yuvPlans_.size() <= 1) {
+		primary = outputs[0].second;
+	} else {
+		for (auto &[stream, buffer] : outputs) {
+			if (stream == yuvPlans_[0].stream) {
+				primary = buffer;
+				break;
+			}
+		}
+	}
+
 	/* Copy metadata from the input buffer */
-	FrameMetadata &metadata = output->_d()->metadata();
-	metadata.status = input->metadata().status;
-	metadata.sequence = input->metadata().sequence;
-	metadata.timestamp = input->metadata().timestamp;
+	for (auto &[stream, buffer] : outputs) {
+		FrameMetadata &metadata = buffer->_d()->metadata();
+		metadata.status = input->metadata().status;
+		metadata.sequence = input->metadata().sequence;
+		metadata.timestamp = input->metadata().timestamp;
+	}
 
 	MappedFrameBuffer in(input, MappedFrameBuffer::MapFlag::Read);
-	MappedFrameBuffer out(output, MappedFrameBuffer::MapFlag::Write);
-	if (!in.isValid() || !out.isValid()) {
+	std::vector<MappedFrameBuffer> outs;
+	outs.reserve(outputs.size());
+	bool mapFailed = !in.isValid();
+	for (auto &[stream, buffer] : outputs) {
+		outs.emplace_back(buffer, MappedFrameBuffer::MapFlag::Write);
+		mapFailed = mapFailed || !outs.back().isValid();
+	}
+	if (mapFailed) {
 		LOG(Debayer, Error) << "mmap-ing buffer(s) failed";
-		metadata.status = FrameMetadata::FrameError;
+		for (auto &[stream, buffer] : outputs)
+			buffer->_d()->metadata().status = FrameMetadata::FrameError;
 		return;
 	}
 
+	MappedFrameBuffer *primaryMap = nullptr;
+	for (unsigned int i = 0; i < outputs.size(); i++) {
+		if (outputs[i].second == primary)
+			primaryMap = &outs[i];
+	}
+
 	stats_->startFrame(frame);
+
+	uint8_t *dst = yuvOutput_ ? rgbWork_.data() : outs[0].planes()[0].data();
 
 	workPendingMutex_.lock();
 	workPending_ = (1 << threads_.size()) - 1;
@@ -1098,7 +1237,7 @@ void DebayerCpu::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
 	for (auto &thread : threads_)
 		thread->invokeMethod(&DebayerCpuThread::process,
 				     ConnectionTypeQueued, frame,
-				     in.planes()[0].data(), out.planes()[0].data());
+				     in.planes()[0].data(), dst);
 
 	{
 		MutexLocker locker(workPendingMutex_);
@@ -1107,7 +1246,75 @@ void DebayerCpu::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
 		});
 	}
 
-	metadata.planes()[0].bytesused = out.planes()[0].size();
+	if (yuvOutput_) {
+		const unsigned int primaryStride =
+			yuvPlans_.empty() ? yuvStride_ : yuvPlans_[0].stride;
+		uint8_t *luma;
+		uint8_t *chroma;
+
+		if (primaryMap) {
+			luma = primaryMap->planes()[0].data();
+			if (primaryMap->planes().size() >= 2)
+				chroma = primaryMap->planes()[1].data();
+			else
+				chroma = luma + primaryStride * window_.height;
+		} else {
+			luma = yuvScratch_.data();
+			chroma = luma + primaryStride * window_.height;
+		}
+
+		if (yuvNV21_)
+			libyuv::ARGBToNV21(rgbWork_.data(), outputConfig_.stride,
+					   luma, primaryStride, chroma, primaryStride,
+					   window_.width, window_.height);
+		else
+			libyuv::ARGBToNV12(rgbWork_.data(), outputConfig_.stride,
+					   luma, primaryStride, chroma, primaryStride,
+					   window_.width, window_.height);
+
+		/* Produce the secondary streams by scaling the primary. */
+		for (unsigned int i = 0; i < outputs.size(); i++) {
+			if (outputs[i].second == primary)
+				continue;
+
+			const YuvOutputPlan *plan = nullptr;
+			for (const YuvOutputPlan &p : yuvPlans_) {
+				if (p.stream == outputs[i].first) {
+					plan = &p;
+					break;
+				}
+			}
+			if (!plan) {
+				LOG(Debayer, Error)
+					<< "No output plan for stream, dropping buffer";
+				outputs[i].second->_d()->metadata().status =
+					FrameMetadata::FrameError;
+				continue;
+			}
+
+			uint8_t *sLuma = outs[i].planes()[0].data();
+			uint8_t *sChroma;
+			if (outs[i].planes().size() >= 2)
+				sChroma = outs[i].planes()[1].data();
+			else
+				sChroma = sLuma + plan->stride * plan->size.height;
+
+			/* NV12/NV21 share the interleaved-chroma layout. */
+			libyuv::NV12Scale(luma, primaryStride,
+					  chroma, primaryStride,
+					  window_.width, window_.height,
+					  sLuma, plan->stride,
+					  sChroma, plan->stride,
+					  plan->size.width, plan->size.height,
+					  libyuv::kFilterBilinear);
+		}
+	}
+
+	for (unsigned int i = 0; i < outputs.size(); i++) {
+		FrameMetadata &metadata = outputs[i].second->_d()->metadata();
+		for (unsigned int p = 0; p < outs[i].planes().size(); p++)
+			metadata.planes()[p].bytesused = outs[i].planes()[p].size();
+	}
 
 	dmaSyncers.clear();
 
@@ -1120,7 +1327,10 @@ void DebayerCpu::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
 	 * \todo Pass real bufferId once stats buffer passing is changed.
 	 */
 	stats_->finishFrame(frame, 0);
-	outputBufferReady.emit(output);
+
+	/* Complete the outputs in queueBuffers() order. */
+	for (auto &[stream, buffer] : outputs)
+		outputBufferReady.emit(buffer);
 	inputBufferReady.emit(input);
 }
 

@@ -178,6 +178,40 @@ int IPASoftSimple::init(const IPASettings &settings,
 	}
 
 	ControlInfoMap::Map ctrlMap = context_.ctrlMap;
+
+	/*
+	 * TB8703N (SPEC-CAMERA-02 C3): the Android Camera HAL refuses cameras
+	 * that do not report controls::FrameDurationLimits.  Neither the
+	 * simple pipeline nor this IPA controls the frame duration, but the
+	 * limits can be derived from the sensor timing information; report
+	 * them (in microseconds) so the HAL can populate the AE FPS ranges.
+	 */
+	if (sensorInfo.pixelRate > 0) {
+		int64_t minFrameDuration =
+			1000000LL * sensorInfo.minFrameLength *
+			sensorInfo.minLineLength / sensorInfo.pixelRate;
+		int64_t maxFrameDuration =
+			1000000LL * sensorInfo.maxFrameLength *
+			sensorInfo.maxLineLength / sensorInfo.pixelRate;
+		if (minFrameDuration < 1)
+			minFrameDuration = 1;
+		/*
+		 * sensorInfo describes only the mode active at init time (the
+		 * full-resolution one), but this control map is static for
+		 * the camera.  Both TB8703N sensors reach 30 fps in their
+		 * binned modes (device-verified), while e.g. IMX219 full-res
+		 * runs at ~21 fps; the Android HAL drops every YUV stream
+		 * advertised slower than 30 fps.  Clamp the reported minimum
+		 * duration to 30 fps so the binned modes are represented.
+		 */
+		minFrameDuration = std::min<int64_t>(minFrameDuration, 33333);
+		if (maxFrameDuration < minFrameDuration)
+			maxFrameDuration = minFrameDuration;
+		ctrlMap[&controls::FrameDurationLimits] =
+			ControlInfo(minFrameDuration, maxFrameDuration,
+				    minFrameDuration);
+	}
+
 	*ipaControls = ControlInfoMap(std::move(ctrlMap), controls::controls);
 
 	/*

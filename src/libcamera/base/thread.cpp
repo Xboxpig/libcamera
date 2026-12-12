@@ -462,7 +462,13 @@ void Thread::setThreadAffinityInternal()
 		return;
 
 	const cpu_set_t &cpuset = data_->cpuset_.value();
+#ifdef __BIONIC__
+	/* Bionic lacks pthread_setaffinity_np(); use the tid-based API. */
+	sched_setaffinity(pthread_gettid_np(thread_.native_handle()),
+			  sizeof(cpuset), &cpuset);
+#else
 	pthread_setaffinity_np(thread_.native_handle(), sizeof(cpuset), &cpuset);
+#endif
 }
 
 /**

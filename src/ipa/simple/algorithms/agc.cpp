@@ -145,6 +145,59 @@ void Agc::process(IPAContext &context,
 		context.activeState.agc.valid = true;
 	}
 
+	if (context.mobileSensor()) {
+		auto &state = context.activeState.agc;
+		const auto &limits = context.configuration.agc;
+
+		/* The simple pipeline may lack frame-start feedback. Keep the
+		 * last command across the intervening frames without statistics.
+		 */
+		if (stats->valid) {
+			const auto &hist = stats->yHistogram;
+			const double black = context.activeState.blc.level / 256.0;
+			uint64_t count = 0;
+			double sum = 0;
+			for (unsigned int i = 0; i < hist.size(); ++i) {
+				count += hist[i];
+				sum += hist[i] * std::max(0.0, (i + 0.5) / hist.size() - black);
+			}
+
+			if (count) {
+				/* Reserve headroom for white balance before gamma. */
+				unsigned int high = hist.size();
+				uint64_t tail = 0;
+				while (high && tail * 32 < count)
+					tail += hist[--high];
+				const double range = std::max(1.0 / 64, 1.0 - black);
+				const double mean = sum / (count * range);
+				const double p97 = ((high + 0.5) / hist.size() - black) / range;
+				const double ratio = std::min(0.185 / std::max(mean, 0.001),
+							      0.69 / std::max(p97, 0.001));
+				const double step = std::clamp(std::pow(ratio, 0.65), 0.42, 1.85);
+				state.converged = std::abs(step - 1) < 0.055;
+				if (!state.converged) {
+					const double total = state.exposure * state.again * step;
+					const int lines = std::clamp<int>(std::lround(total / limits.again10),
+									 limits.exposureMin, limits.exposureMax);
+					const double gain = std::clamp(total / lines, limits.againMin,
+								       limits.againMax);
+					state.converged = state.exposure == lines && state.again == gain;
+					state.exposure = lines;
+					state.again = gain;
+				}
+				LOG(IPASoftExposure, Debug) << "linear mean " << mean
+					<< " p97 " << p97 << " lines " << state.exposure
+					<< " gain " << state.again;
+			}
+		}
+
+		metadata.set(controls::AeState, state.converged ? controls::AeStateConverged
+							      : controls::AeStateSearching);
+		frameContext.sensor.exposure = state.exposure;
+		frameContext.sensor.gain = state.again;
+		return;
+	}
+
 	if (!stats->valid) {
 		/*
 		 * Use the new exposure and gain values calculated the last time

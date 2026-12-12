@@ -436,6 +436,9 @@ void CameraDevice::stop()
 	MutexLocker stateLock(stateMutex_);
 
 	camera_->stop();
+	focus_.stop();
+	/* A repeating request can omit settings after its first frame. */
+	lastSettings_ = {};
 
 	{
 		MutexLocker descriptorsLock(descriptorsMutex_);
@@ -635,7 +638,21 @@ int CameraDevice::configureStreams(camera3_stream_configuration_t *stream_list)
 		}
 
 		Camera3StreamConfig streamConfig;
-		streamConfig.streams = { { stream, CameraStream::Type::Direct } };
+		/*
+		 * TB8703N (SPEC-CAMERA-02 C4): never feed gralloc buffers
+		 * directly to the softISP.  The vendor gralloc (minigbm)
+		 * picks its own plane layout (NV12 luma stride aligned to
+		 * 128 on msm) which the simple pipeline cannot honour, so
+		 * YUV streams are rendered into internal dma-heap buffers
+		 * and copied/scaled into the framework buffers by
+		 * PostProcessorYuv using the real gralloc strides.
+		 */
+		if (format == formats::NV12) {
+			stream->usage |= GRALLOC_USAGE_SW_WRITE_OFTEN;
+			streamConfig.streams = { { stream, CameraStream::Type::Internal } };
+		} else {
+			streamConfig.streams = { { stream, CameraStream::Type::Direct } };
+		}
 		streamConfig.config.size = size;
 		streamConfig.config.pixelFormat = format;
 		streamConfigs.push_back(std::move(streamConfig));
@@ -722,22 +739,60 @@ int CameraDevice::configureStreams(camera3_stream_configuration_t *stream_list)
 			 * Direct stream. Cache the Direct stream pointer, to
 			 * be used when constructing the subsequent mapped
 			 * streams.
+			 *
+			 * TB8703N (SPEC-CAMERA-02 C4): YUV streams are forced
+			 * to Internal on this platform (softISP renders into
+			 * dma-heap buffers), so an Internal stream is a valid
+			 * post-processing source too, but only when it is the
+			 * first stream of the config (a JPEG stream appended
+			 * as Internal must not overwrite the cached source).
 			 */
-			if (stream.type == CameraStream::Type::Direct)
+			if (stream.type == CameraStream::Type::Direct ||
+			    (stream.type == CameraStream::Type::Internal &&
+			     &stream == &streamConfig.streams.front()))
 				sourceStream = &streams_.back();
 		}
 	}
 
+	/*
+	 * TB8703N (SPEC-CAMERA-02 C4): validate() may return Adjusted for
+	 * fields this HAL does not request explicitly, most notably the
+	 * orientation: the rear sensor is mounted at 90 degrees, which
+	 * cannot be synthesised with flips, so computeTransform() always
+	 * changes the default Rotate0 and flags the configuration as
+	 * Adjusted (rotation is reported to Android separately through
+	 * ANDROID_SENSOR_ORIENTATION and handled by the framework).
+	 * Snapshot the stream parameters we do care about and accept an
+	 * Adjusted result as long as none of them were touched.
+	 */
+	std::vector<std::pair<Size, PixelFormat>> requestedStreams;
+	for (const StreamConfiguration &cfg : *config)
+		requestedStreams.emplace_back(cfg.size, cfg.pixelFormat);
+
 	switch (config->validate()) {
 	case CameraConfiguration::Valid:
 		break;
-	case CameraConfiguration::Adjusted:
+	case CameraConfiguration::Adjusted: {
+		bool streamsIntact = config->size() == requestedStreams.size();
+		for (unsigned int i = 0; streamsIntact && i < config->size(); ++i) {
+			const StreamConfiguration &cfg = config->at(i);
+			streamsIntact = cfg.size == requestedStreams[i].first &&
+					cfg.pixelFormat == requestedStreams[i].second;
+		}
+
+		if (streamsIntact) {
+			LOG(HAL, Info)
+				<< "Camera configuration adjusted (soft fields only), proceeding";
+			break;
+		}
+
 		LOG(HAL, Info) << "Camera configuration adjusted";
 
 		for (const StreamConfiguration &cfg : *config)
 			LOG(HAL, Info) << " - " << cfg.toString();
 
 		return -EINVAL;
+	}
 	case CameraConfiguration::Invalid:
 		LOG(HAL, Info) << "Camera configuration invalid";
 		return -EINVAL;
@@ -803,10 +858,19 @@ int CameraDevice::processControls(Camera3RequestDescriptor *descriptor)
 	if (!settings.isValid())
 		return 0;
 
-	/* Translate the Android request settings to libcamera controls. */
+	/*
+	 * Translate the Android request settings to libcamera controls.
+	 *
+	 * TB8703N (SPEC-CAMERA-02 C5): only translate controls the camera
+	 * actually supports.  The simple pipeline exposes neither ScalerCrop
+	 * nor FaceDetectMode, and setting them logged a per-frame ERROR from
+	 * ControlList::set() for every capture request.
+	 */
 	ControlList &controls = descriptor->request_->controls();
+	const ControlInfoMap &supported = camera_->controls();
 	camera_metadata_ro_entry_t entry;
-	if (settings.getEntry(ANDROID_SCALER_CROP_REGION, &entry)) {
+	if (supported.count(&controls::ScalerCrop) &&
+	    settings.getEntry(ANDROID_SCALER_CROP_REGION, &entry)) {
 		const int32_t *data = entry.data.i32;
 		Rectangle cropRegion{ data[0], data[1],
 				      static_cast<unsigned int>(data[2]),
@@ -814,12 +878,14 @@ int CameraDevice::processControls(Camera3RequestDescriptor *descriptor)
 		controls.set(controls::ScalerCrop, cropRegion);
 	}
 
-	if (settings.getEntry(ANDROID_STATISTICS_FACE_DETECT_MODE, &entry)) {
+	if (supported.count(&controls::draft::FaceDetectMode) &&
+	    settings.getEntry(ANDROID_STATISTICS_FACE_DETECT_MODE, &entry)) {
 		const uint8_t *data = entry.data.u8;
 		controls.set(controls::draft::FaceDetectMode, data[0]);
 	}
 
-	if (settings.getEntry(ANDROID_SENSOR_TEST_PATTERN_MODE, &entry)) {
+	if (supported.count(&controls::draft::TestPatternMode) &&
+	    settings.getEntry(ANDROID_SENSOR_TEST_PATTERN_MODE, &entry)) {
 		const int32_t data = *entry.data.i32;
 		int32_t testPatternMode = controls::draft::TestPatternModeOff;
 		switch (data) {
@@ -1112,8 +1178,6 @@ int CameraDevice::processCaptureRequest(camera3_capture_request_t *camera3Reques
 	}
 
 	if (state_ == State::Stopped) {
-		lastSettings_ = {};
-
 		ret = camera_->start();
 		if (ret) {
 			LOG(HAL, Error) << "Failed to start camera";
@@ -1201,6 +1265,7 @@ void CameraDevice::requestComplete(Request *request)
 	 * Notify if the metadata generation has failed, but continue processing
 	 * buffers and return an empty metadata pack.
 	 */
+	focus_.process(camera_->id(), request, descriptor->settings_);
 	descriptor->resultMetadata_ = getResultMetadata(*descriptor);
 	if (!descriptor->resultMetadata_) {
 		notifyError(descriptor->frameNumber_, nullptr, CAMERA3_MSG_ERROR_RESULT);
@@ -1488,16 +1553,18 @@ CameraDevice::getResultMetadata(const Camera3RequestDescriptor &descriptor) cons
 			(uint8_t)ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER_IDLE;
 	resultMetadata->addEntry(ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER, value);
 
-	value = ANDROID_CONTROL_AE_STATE_CONVERGED;
+	value = metadata.get(controls::AeState) == controls::AeStateSearching
+			? ANDROID_CONTROL_AE_STATE_SEARCHING
+			: ANDROID_CONTROL_AE_STATE_CONVERGED;
 	resultMetadata->addEntry(ANDROID_CONTROL_AE_STATE, value);
 
-	value = ANDROID_CONTROL_AF_MODE_OFF;
+	value = focus_.mode;
 	resultMetadata->addEntry(ANDROID_CONTROL_AF_MODE, value);
 
-	value = ANDROID_CONTROL_AF_STATE_INACTIVE;
+	value = focus_.state;
 	resultMetadata->addEntry(ANDROID_CONTROL_AF_STATE, value);
 
-	value = ANDROID_CONTROL_AF_TRIGGER_IDLE;
+	value = focus_.trigger;
 	resultMetadata->addEntry(ANDROID_CONTROL_AF_TRIGGER, value);
 
 	value = ANDROID_CONTROL_AWB_MODE_AUTO;

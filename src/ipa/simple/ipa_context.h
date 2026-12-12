@@ -40,6 +40,7 @@ struct IPAActiveState {
 		int32_t exposure;
 		double again;
 		bool valid;
+		bool converged;
 	} agc;
 
 	struct {
@@ -90,6 +91,11 @@ struct IPAContext {
 	FCQueue<IPAFrameContext> frameContexts;
 	ControlInfoMap::Map ctrlMap;
 	bool ccmEnabled = false;
+
+	bool mobileSensor() const
+	{
+		return sensorInfo.model == "imx219" || sensorInfo.model == "ov02a10";
+	}
 };
 
 } /* namespace ipa::soft */

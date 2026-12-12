@@ -6,6 +6,7 @@
  */
 
 #include "camera_capabilities.h"
+#include "tb8703_focus.h"
 
 #include <algorithm>
 #include <array>
@@ -501,7 +502,22 @@ int CameraCapabilities::initializeStreamConfigurations()
 	 * \todo JPEG - Adjust the maximum available resolution by taking the
 	 * JPEG encoder requirements into account (alignment and aspect ratio).
 	 */
-	const Size maxRes = cfg.size;
+	Size maxRes = cfg.size;
+
+	/*
+	 * TB8703N (SPEC-CAMERA-02 C4): cap the advertised resolutions at the
+	 * sensor's binned/cropped ~2MP 30fps modes.  The softISP debayers on
+	 * the CPU: the full-resolution IMX219 mode (3280x2464, 21fps sensor
+	 * cap) takes ~150ms/frame, which makes any capture session that
+	 * includes it unusable, while the binned modes run at 30fps.  Larger
+	 * stills can be revisited with a faster ISP path.
+	 */
+	constexpr uint64_t kMaxStreamArea = 2100000;
+	while (static_cast<uint64_t>(maxRes.width) * maxRes.height > kMaxStreamArea) {
+		maxRes.width = (maxRes.width / 2) & ~1;
+		maxRes.height = (maxRes.height / 2) & ~1;
+	}
+
 	LOG(HAL, Debug) << "Maximum supported resolution: " << maxRes;
 
 	/*
@@ -965,6 +981,12 @@ int CameraCapabilities::initializeStaticMetadata()
 	std::vector<uint8_t> availableAfModes = {
 		ANDROID_CONTROL_AF_MODE_OFF,
 	};
+	const bool hasLens = TbFocus::supported(camera_->id());
+	if (hasLens) {
+		availableAfModes.push_back(ANDROID_CONTROL_AF_MODE_AUTO);
+		availableAfModes.push_back(ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE);
+		availableAfModes.push_back(ANDROID_CONTROL_AF_MODE_CONTINUOUS_VIDEO);
+	}
 	staticMetadata_->addEntry(ANDROID_CONTROL_AF_AVAILABLE_MODES,
 				  availableAfModes);
 
@@ -1072,11 +1094,19 @@ int CameraCapabilities::initializeStaticMetadata()
 					  pixelArraySize);
 	}
 
-	const auto &cellSize = properties.get<Size>(properties::UnitCellSize);
-	if (cellSize) {
+	/*
+	 * TB8703N (SPEC-CAMERA-02 C5): always report a physical sensor size.
+	 * Apps (e.g. Camera Go) call SENSOR_INFO_PHYSICAL_SIZE.getWidth()
+	 * unconditionally and crash when the key is absent.  When the sensor
+	 * is not in the libcamera properties database, assume a generic
+	 * 1.4 um unit cell rather than omitting the key.
+	 */
+	{
+		const auto &cellSize = properties.get<Size>(properties::UnitCellSize);
+		const Size cell = cellSize.value_or(Size{ 1400, 1400 });
 		std::array<float, 2> physicalSize{
-			cellSize->width * pixelArraySize[0] / 1e6f,
-			cellSize->height * pixelArraySize[1] / 1e6f
+			cell.width * pixelArraySize[0] / 1e6f,
+			cell.height * pixelArraySize[1] / 1e6f
 		};
 		staticMetadata_->addEntry(ANDROID_SENSOR_INFO_PHYSICAL_SIZE,
 					  physicalSize);
@@ -1284,7 +1314,7 @@ int CameraCapabilities::initializeStaticMetadata()
 	staticMetadata_->addEntry(ANDROID_LENS_INFO_HYPERFOCAL_DISTANCE,
 				  hypeFocalDistance);
 
-	float minFocusDistance = 0;
+	float minFocusDistance = hasLens ? 10.f : 0.f;
 	staticMetadata_->addEntry(ANDROID_LENS_INFO_MINIMUM_FOCUS_DISTANCE,
 				  minFocusDistance);
 
@@ -1567,7 +1597,9 @@ std::unique_ptr<CameraMetadata> CameraCapabilities::requestTemplatePreview() con
 	requestTemplate->addEntry(ANDROID_CONTROL_AE_ANTIBANDING_MODE,
 				  aeAntibandingMode);
 
-	uint8_t afMode = ANDROID_CONTROL_AF_MODE_OFF;
+	uint8_t afMode = TbFocus::supported(camera_->id())
+				? ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE
+				: ANDROID_CONTROL_AF_MODE_OFF;
 	requestTemplate->addEntry(ANDROID_CONTROL_AF_MODE, afMode);
 
 	uint8_t afTrigger = ANDROID_CONTROL_AF_TRIGGER_IDLE;

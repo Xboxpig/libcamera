@@ -27,6 +27,7 @@
 #include <libcamera/stream.h>
 
 #include "camera_capabilities.h"
+#include "tb8703_focus.h"
 #include "camera_metadata.h"
 #include "camera_stream.h"
 #include "hal_framebuffer.h"
@@ -111,6 +112,7 @@ private:
 	std::shared_ptr<libcamera::Camera> camera_;
 	std::unique_ptr<libcamera::CameraConfiguration> config_;
 	CameraCapabilities capabilities_;
+	TbFocus focus_;
 
 	std::map<unsigned int, std::unique_ptr<CameraMetadata>> requestTemplates_;
 	const camera3_callback_ops_t *callbacks_;
